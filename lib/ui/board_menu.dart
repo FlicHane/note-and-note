@@ -16,6 +16,8 @@ Future<void> showBoardMenu(
   required BoardController controller,
   required Future<void> Function(String name) onCreateBoard,
   required Future<void> Function(String boardId, String name) onRenameBoard,
+  VoidCallback? onEnterWidgetMode,
+  VoidCallback? onOpenWidgetModeSettings,
 }) {
   return showGeneralDialog<void>(
     context: context,
@@ -53,6 +55,8 @@ Future<void> showBoardMenu(
               controller: controller,
               onCreateBoard: onCreateBoard,
               onRenameBoard: onRenameBoard,
+              onEnterWidgetMode: onEnterWidgetMode,
+              onOpenWidgetModeSettings: onOpenWidgetModeSettings,
               onClose: () => Navigator.of(dialogContext).pop(),
             ),
           ),
@@ -69,6 +73,8 @@ class _BoardMenu extends StatelessWidget {
     required this.controller,
     required this.onCreateBoard,
     required this.onRenameBoard,
+    this.onEnterWidgetMode,
+    this.onOpenWidgetModeSettings,
     required this.onClose,
   });
 
@@ -77,6 +83,8 @@ class _BoardMenu extends StatelessWidget {
   final BoardController controller;
   final Future<void> Function(String name) onCreateBoard;
   final Future<void> Function(String boardId, String name) onRenameBoard;
+  final VoidCallback? onEnterWidgetMode;
+  final VoidCallback? onOpenWidgetModeSettings;
   final VoidCallback onClose;
 
   String _nextBoardName(List<Board> boards) {
@@ -152,6 +160,36 @@ class _BoardMenu extends StatelessWidget {
                         },
                       ),
                     ],
+                  ),
+                if (onEnterWidgetMode != null)
+                  FluentMenuItem(
+                    key: const ValueKey('board-widget-mode-item'),
+                    onPressed: () {
+                      onEnterWidgetMode!();
+                      onClose();
+                    },
+                    child: const Row(
+                      children: [
+                        Icon(CupertinoIcons.sidebar_left, size: 16),
+                        SizedBox(width: 8),
+                        Expanded(child: Text('桌面组件模式')),
+                      ],
+                    ),
+                  ),
+                if (onOpenWidgetModeSettings != null)
+                  FluentMenuItem(
+                    key: const ValueKey('board-widget-settings-item'),
+                    onPressed: () {
+                      onOpenWidgetModeSettings!();
+                      onClose();
+                    },
+                    child: const Row(
+                      children: [
+                        Icon(CupertinoIcons.gear, size: 16),
+                        SizedBox(width: 8),
+                        Expanded(child: Text('组件模式设置')),
+                      ],
+                    ),
                   ),
                 const FluentMenuDivider(),
                 FluentMenuItem(

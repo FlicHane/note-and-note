@@ -16,6 +16,7 @@ import '../domain/tree_layout.dart';
 import '../state/board_controller.dart';
 import '../state/font_settings_controller.dart';
 import '../state/sync_controller.dart';
+import '../state/widget_mode_controller.dart';
 import 'app_palette.dart';
 import 'board_alignment.dart';
 import 'board_menu.dart';
@@ -34,6 +35,8 @@ import 'sync_settings_page.dart';
 import 'sync_status.dart';
 import 'trash_page.dart';
 import 'tray_panel.dart';
+import 'widget_mode_settings_page.dart';
+import 'widget_mode_toolbar.dart';
 
 class BoardPage extends StatefulWidget {
   const BoardPage({
@@ -44,6 +47,7 @@ class BoardPage extends StatefulWidget {
     required this.secretStore,
     this.fontSettingsController,
     this.viewportStateStore,
+    this.widgetModeController,
     this.initialViewport = const BoardViewportState(),
   });
 
@@ -53,6 +57,7 @@ class BoardPage extends StatefulWidget {
   final SecretStore secretStore;
   final FontSettingsController? fontSettingsController;
   final ViewportStateStore? viewportStateStore;
+  final WidgetModeController? widgetModeController;
   final BoardViewportState initialViewport;
 
   @override
@@ -1425,6 +1430,20 @@ class _BoardPageState extends State<BoardPage> {
                       ),
                     ),
                   ),
+                if (widget.widgetModeController != null)
+                  ListenableBuilder(
+                    listenable: widget.widgetModeController!,
+                    builder: (context, _) {
+                      final controller = widget.widgetModeController!;
+                      if (!controller.isActive) {
+                        return const SizedBox.shrink();
+                      }
+                      return WidgetModeToolbar(
+                        onExit: () => controller.exit(),
+                        onOpenSettings: _openWidgetModeSettings,
+                      );
+                    },
+                  ),
               ],
             );
           },
@@ -1544,6 +1563,39 @@ class _BoardPageState extends State<BoardPage> {
     );
   }
 
+  Future<void> _enterWidgetMode() async {
+    final controller = widget.widgetModeController;
+    if (controller == null || controller.isActive) {
+      return;
+    }
+    FocusManager.instance.primaryFocus?.unfocus();
+    final config = controller.config;
+    final hasBoard = widget.boardController.boards.any(
+      (board) => board.id == config.boardId,
+    );
+    if (hasBoard) {
+      widget.boardController.selectBoard(config.boardId);
+    }
+    await controller.enter();
+  }
+
+  Future<void> _openWidgetModeSettings() async {
+    final controller = widget.widgetModeController;
+    if (controller == null) {
+      return;
+    }
+    FocusManager.instance.primaryFocus?.unfocus();
+    await Navigator.of(context).push<void>(
+      CupertinoPageRoute(
+        builder: (_) => WidgetModeSettingsPage(
+          widgetModeController: controller,
+          boardController: widget.boardController,
+        ),
+      ),
+    );
+    _scheduleConflictCheck();
+  }
+
   Future<void> _openBoardMenu() async {
     FocusManager.instance.primaryFocus?.unfocus();
     final renderObject = _boardButtonKey.currentContext?.findRenderObject();
@@ -1566,6 +1618,14 @@ class _BoardPageState extends State<BoardPage> {
         widget.syncController.onLocalChange();
         _scheduleConflictCheck();
       },
+      onEnterWidgetMode:
+          widget.widgetModeController != null &&
+              !widget.widgetModeController!.isActive
+          ? _enterWidgetMode
+          : null,
+      onOpenWidgetModeSettings: widget.widgetModeController != null
+          ? _openWidgetModeSettings
+          : null,
     );
   }
 

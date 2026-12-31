@@ -12,9 +12,12 @@ import 'data/git_sync_engine.dart';
 import 'data/secret_store.dart';
 import 'data/sync_config_store.dart';
 import 'data/viewport_state_store.dart';
+import 'data/widget_mode_config_store.dart';
 import 'state/board_controller.dart';
 import 'state/font_settings_controller.dart';
 import 'state/sync_controller.dart';
+import 'state/widget_mode_controller.dart';
+import 'state/window_manager_port.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -58,6 +61,22 @@ Future<void> main() async {
     engine: GitSyncEngine(),
   );
 
+  WidgetModeController? widgetModeController;
+  if (Platform.isWindows) {
+    try {
+      widgetModeController = WidgetModeController(
+        store: WidgetModeConfigStore(
+          WidgetModeConfigStore.pathForSupportDirectory(
+            supportDirectory.path,
+          ),
+        ),
+        port: const WindowManagerSystemWindowPort(),
+      );
+    } on Object catch (error) {
+      debugPrint('桌面组件模式不可用: $error');
+    }
+  }
+
   runApp(
     FlicsThingApp(
       boardController: boardController,
@@ -67,6 +86,7 @@ Future<void> main() async {
       fontSettingsController: fontSettingsController,
       viewportStateStore: viewportStateStore,
       initialViewport: initialViewport,
+      widgetModeController: widgetModeController,
     ),
   );
   unawaited(syncController.initialize());

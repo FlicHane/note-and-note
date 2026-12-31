@@ -7,6 +7,7 @@ import 'data/viewport_state_store.dart';
 import 'state/board_controller.dart';
 import 'state/font_settings_controller.dart';
 import 'state/sync_controller.dart';
+import 'state/widget_mode_controller.dart';
 import 'ui/board_page.dart';
 import 'ui/fluent/fluent_theme.dart';
 
@@ -19,6 +20,7 @@ class FlicsThingApp extends StatefulWidget {
     required this.secretStore,
     this.fontSettingsController,
     this.viewportStateStore,
+    this.widgetModeController,
     this.initialViewport = const BoardViewportState(),
   });
 
@@ -28,6 +30,7 @@ class FlicsThingApp extends StatefulWidget {
   final SecretStore secretStore;
   final FontSettingsController? fontSettingsController;
   final ViewportStateStore? viewportStateStore;
+  final WidgetModeController? widgetModeController;
   final BoardViewportState initialViewport;
 
   @override
@@ -112,6 +115,7 @@ class _FlicsThingAppState extends State<FlicsThingApp>
         secretStore: widget.secretStore,
         fontSettingsController: _fontSettingsController,
         viewportStateStore: widget.viewportStateStore,
+        widgetModeController: widget.widgetModeController,
         initialViewport: widget.initialViewport,
       ),
     );
