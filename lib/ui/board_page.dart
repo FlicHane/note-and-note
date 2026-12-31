@@ -1430,20 +1430,7 @@ class _BoardPageState extends State<BoardPage> {
                       ),
                     ),
                   ),
-                if (widget.widgetModeController != null)
-                  ListenableBuilder(
-                    listenable: widget.widgetModeController!,
-                    builder: (context, _) {
-                      final controller = widget.widgetModeController!;
-                      if (!controller.isActive) {
-                        return const SizedBox.shrink();
-                      }
-                      return WidgetModeToolbar(
-                        onExit: () => controller.exit(),
-                        onOpenSettings: _openWidgetModeSettings,
-                      );
-                    },
-                  ),
+                WidgetModeToolbar(controller: widget.widgetModeController),
               ],
             );
           },
