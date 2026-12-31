@@ -1,7 +1,7 @@
 name: flics_thing
 description: "Note and Note - 一块随手记录并自由摆放卡片的白板。"
 publish_to: 'none'
-version: 1.0.5+6
+version: 1.0.6+7
 
 environment:
   sdk: ^3.8.0
