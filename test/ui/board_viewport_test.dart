@@ -48,4 +48,27 @@ void main() {
     expect(center.dy, closeTo(300, 0.0001));
     viewport.dispose();
   });
+
+  test('调整视口尺寸时保持中心处的板子坐标不变', () {
+    final viewport = BoardViewportController()
+      ..setViewportSize(const Size(800, 600))
+      ..panBy(const Offset(120, -30))
+      ..zoomAt(const Offset(300, 200), 1.5);
+    final centerInWorld = viewport.toWorld(const Offset(400, 300));
+    final initialOffset = viewport.offset;
+
+    viewport.setViewportSize(const Size(1200, 800));
+
+    final resizedCenterInWorld = viewport.toWorld(const Offset(600, 400));
+    expect(resizedCenterInWorld.dx, closeTo(centerInWorld.dx, 0.0001));
+    expect(resizedCenterInWorld.dy, closeTo(centerInWorld.dy, 0.0001));
+    expect(viewport.offset.dx, closeTo(initialOffset.dx + 200, 0.0001));
+    expect(viewport.offset.dy, closeTo(initialOffset.dy + 100, 0.0001));
+
+    viewport.setViewportSize(const Size(800, 600));
+
+    expect(viewport.offset.dx, closeTo(initialOffset.dx, 0.0001));
+    expect(viewport.offset.dy, closeTo(initialOffset.dy, 0.0001));
+    viewport.dispose();
+  });
 }

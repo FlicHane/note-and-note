@@ -43,6 +43,10 @@ class BoardViewportController extends ChangeNotifier {
     if (size == _viewportSize || size.isEmpty) {
       return;
     }
+    if (!_viewportSize.isEmpty) {
+      final centerInWorld = toWorld(_viewportSize.center(Offset.zero));
+      _offset = size.center(Offset.zero) - centerInWorld * _scale;
+    }
     _viewportSize = size;
     notifyListeners();
   }
