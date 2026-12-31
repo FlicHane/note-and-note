@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+pattern='[A-Za-z]:\\[A-Za-z0-9_.() -]+\\'
+matches=$(git grep --cached -I -n -E "$pattern" -- . ':(exclude).githooks/pre-commit' 2>/dev/null || true)
+if [ -n "$matches" ]; then
+  printf '%s\n' '发现已暂存内容包含本机绝对路径，请改为参数或环境变量后再提交：' >&2
+  printf '%s\n' "$matches" >&2
+  exit 1
+fi

@@ -1,0 +1,33 @@
+name: flics_thing
+description: "Note and Note - 一块随手记录并自由摆放卡片的白板。"
+publish_to: 'none'
+version: 1.0.5+6
+
+environment:
+  sdk: ^3.8.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  git_dart: ^0.4.0
+  flutter_secure_storage: ^10.3.4
+  path_provider: ^2.1.5
+  path: ^1.9.0
+  uuid: ^4.7.0
+  crypto: ^3.0.8
+  http: ^1.7.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+dependency_overrides:
+  flutter_secure_storage:
+    path: third_party/flutter_secure_storage
+
+flutter:
+  uses-material-design: false

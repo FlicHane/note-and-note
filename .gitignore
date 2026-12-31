@@ -1,0 +1,26 @@
+# flic 本地文件
+.flic/
+Agent.md
+.worktrees/
+
+# Flutter / Dart
+.dart_tool/
+android/.kotlin/
+.flutter
+.flutter_tool_state
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+build/
+.idea/
+*.iml
+.vscode/
+
+# Windows 构建产物
+windows/flutter/ephemeral/
+
+# 系统文件
+Thumbs.db
+Desktop.ini
