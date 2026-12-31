@@ -743,6 +743,9 @@ class GitHubUpdateService implements AppUpdateService {
       'v1.0',
       'powershell.exe',
     );
+    // Do not start PowerShell detached: on Windows it exits immediately
+    // without running the script. A regular child process keeps running
+    // after this application exits.
     await Process.start(
       powershell,
       [
@@ -767,7 +770,6 @@ class GitHubUpdateService implements AppUpdateService {
         '-LogPath',
         p.join(updaterDirectory.path, 'update.log'),
       ],
-      mode: ProcessStartMode.detached,
       workingDirectory: updaterDirectory.path,
     );
   }
