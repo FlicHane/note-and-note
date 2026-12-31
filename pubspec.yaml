@@ -19,6 +19,8 @@ dependencies:
   uuid: ^4.7.0
   crypto: ^3.0.8
   http: ^1.7.0
+  window_manager: ^0.7.2
+  screen_retriever: ^0.4.2
 
 dev_dependencies:
   flutter_test:
