@@ -93,7 +93,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   _UpdatePhase _phase = _UpdatePhase.checking;
   UpdateCheckResult? _checkResult;
   PreparedUpdate? _preparedUpdate;
-  double? _downloadProgress;
+  UpdateDownloadProgress? _downloadProgress;
   String? _error;
 
   @override
@@ -112,11 +112,17 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     });
     try {
       final result = await widget.service.checkForUpdate();
+      final release = result.release;
+      final restored = release == null
+          ? null
+          : await widget.service.restoreUpdate(release);
       if (!mounted) {
         return;
       }
       setState(() {
         _checkResult = result;
+        _preparedUpdate = restored?.preparedUpdate;
+        _downloadProgress = restored?.progress;
         _phase = result.hasUpdate
             ? _UpdatePhase.available
             : _UpdatePhase.upToDate;
@@ -138,7 +144,6 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     }
     setState(() {
       _phase = _UpdatePhase.downloading;
-      _downloadProgress = null;
       _error = null;
     });
     try {
@@ -148,7 +153,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
           if (!mounted) {
             return;
           }
-          setState(() => _downloadProgress = progress.fraction);
+          setState(() => _downloadProgress = progress);
         },
       );
       if (!mounted) {
@@ -199,6 +204,71 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     Navigator.of(context).pop();
   }
 
+  String _formatDownloadProgress(UpdateDownloadProgress progress) {
+    final fraction = progress.fraction;
+    final total = progress.total;
+    if (fraction == null || total == null) {
+      return _formatBytes(progress.received);
+    }
+    return '${(fraction * 100).round()}%'
+        '（${_formatBytes(progress.received)} / ${_formatBytes(total)}）';
+  }
+
+  String _formatBytes(int bytes) {
+    const units = ['B', 'KB', 'MB', 'GB'];
+    var value = bytes.toDouble();
+    var unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+      value /= 1024;
+      unit++;
+    }
+    return '${value.toStringAsFixed(unit == 0 ? 0 : 1)} ${units[unit]}';
+  }
+
+  Widget _buildAvailableContent(
+    UpdateRelease? release,
+    String? currentVersion,
+  ) {
+    final saved = _downloadProgress;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('发现新版本 ${release?.version ?? ''}，当前版本 $currentVersion。'),
+        const SizedBox(height: FluentSpacing.sm),
+        if (_preparedUpdate != null)
+          const Text('安装包已下载并校验，可以直接安装。')
+        else if (saved != null) ...[
+          if (saved.fraction != null) ...[
+            _UpdateProgressBar(value: saved.fraction!),
+            const SizedBox(height: FluentSpacing.sm),
+          ],
+          Text('已下载 ${_formatDownloadProgress(saved)}，点击“继续下载”。'),
+        ] else
+          const Text('更新会下载并校验安装包，然后打开系统安装界面。'),
+      ],
+    );
+  }
+
+  Widget _buildDownloadingContent() {
+    final progress = _downloadProgress;
+    final fraction = progress?.fraction;
+    if (progress == null || fraction == null) {
+      return _BusyMessage(
+        text: progress == null
+            ? '正在下载安装包…'
+            : '正在下载 ${_formatBytes(progress.received)}',
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _UpdateProgressBar(value: fraction),
+        const SizedBox(height: FluentSpacing.md),
+        Text('正在下载 ${_formatDownloadProgress(progress)}'),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return FluentDialog(
@@ -214,26 +284,8 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     return switch (_phase) {
       _UpdatePhase.checking => const _BusyMessage(text: '正在检查更新…'),
       _UpdatePhase.upToDate => Text('当前已是最新版本（$currentVersion）。'),
-      _UpdatePhase.available => Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text('发现新版本 ${release?.version ?? ''}，当前版本 $currentVersion。'),
-          const SizedBox(height: FluentSpacing.sm),
-          const Text('更新会下载并校验安装包，然后自动完成安装。'),
-        ],
-      ),
-      _UpdatePhase.downloading => Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _UpdateProgressBar(value: _downloadProgress),
-          const SizedBox(height: FluentSpacing.md),
-          Text(
-            _downloadProgress == null
-                ? '正在下载安装包…'
-                : '正在下载 ${(_downloadProgress! * 100).round()}%',
-          ),
-        ],
-      ),
+      _UpdatePhase.available => _buildAvailableContent(release, currentVersion),
+      _UpdatePhase.downloading => _buildDownloadingContent(),
       _UpdatePhase.preparing => const _BusyMessage(text: '正在准备更新…'),
       _UpdatePhase.restarting => const _BusyMessage(text: '正在重启并完成更新…'),
       _UpdatePhase.installerOpened => const Text('已打开系统安装界面，请按提示确认安装。'),
@@ -249,6 +301,11 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   }
 
   List<Widget> _buildActions() {
+    final availableAction = _preparedUpdate != null
+        ? '安装更新'
+        : _downloadProgress != null
+        ? '继续下载'
+        : '一键更新';
     return switch (_phase) {
       _UpdatePhase.checking => [
         FluentButton(
@@ -267,7 +324,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
           key: const ValueKey('settings-one-click-update'),
           variant: FluentButtonVariant.primary,
           onPressed: _startUpdate,
-          child: const Text('一键更新'),
+          child: Text(availableAction),
         ),
       ],
       _UpdatePhase.permissionRequired => [
@@ -329,13 +386,13 @@ class _BusyMessage extends StatelessWidget {
 }
 
 class _UpdateProgressBar extends StatelessWidget {
-  const _UpdateProgressBar({this.value});
+  const _UpdateProgressBar({required this.value});
 
-  final double? value;
+  final double value;
 
   @override
   Widget build(BuildContext context) {
-    final progress = (value ?? 0).clamp(0, 1).toDouble();
+    final progress = value.clamp(0, 1).toDouble();
     return SizedBox(
       height: 6,
       child: ClipRRect(
@@ -347,9 +404,7 @@ class _UpdateProgressBar extends StatelessWidget {
               return Align(
                 alignment: Alignment.centerLeft,
                 child: AnimatedContainer(
-                  duration: value == null
-                      ? Duration.zero
-                      : const Duration(milliseconds: 120),
+                  duration: const Duration(milliseconds: 120),
                   curve: Curves.easeOut,
                   width: constraints.maxWidth * progress,
                   color: FluentColors.primary,

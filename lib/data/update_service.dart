@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
@@ -15,11 +14,9 @@ import '../app_version.dart';
 const _updateChannel = MethodChannel('note_and_note/update');
 const _windowsAssetName = 'Note-and-Note-Windows.zip';
 const _androidAssetName = 'Note-and-Note-Android.apk';
-const _parallelDownloadThreshold = 2 * 1024 * 1024;
-const _parallelDownloadWorkers = 16;
-const _parallelChunkTargetBytes = 1024 * 1024;
-const _parallelMinChunks = 8;
-const _parallelMaxChunks = 48;
+const _androidUpdatesDirectoryName = 'updates';
+const _windowsUpdatesDirectoryName = 'note_and_note_updates';
+const _downloadStateFileName = 'state.json';
 
 enum UpdateInstallOutcome { restarting, installerOpened, permissionRequired }
 
@@ -119,6 +116,13 @@ class PreparedUpdate {
   final String fileName;
 }
 
+class UpdateRestoreResult {
+  const UpdateRestoreResult({this.preparedUpdate, this.progress});
+
+  final PreparedUpdate? preparedUpdate;
+  final UpdateDownloadProgress? progress;
+}
+
 class UpdateException implements Exception {
   const UpdateException(this.message);
 
@@ -128,10 +132,94 @@ class UpdateException implements Exception {
   String toString() => message;
 }
 
+class _DownloadRecord {
+  const _DownloadRecord({
+    required this.tag,
+    required this.version,
+    required this.downloadUrl,
+    required this.expectedSize,
+    required this.totalBytes,
+    required this.sha256,
+    this.etag,
+    this.lastModified,
+  });
+
+  factory _DownloadRecord.fromJson(Map<String, dynamic> json) {
+    final tag = json['tag'];
+    final version = json['version'];
+    final downloadUrl = json['downloadUrl'];
+    final expectedSize = json['expectedSize'];
+    final totalBytes = json['totalBytes'];
+    final sha256 = json['sha256'];
+    final etag = json['etag'];
+    final lastModified = json['lastModified'];
+    if (tag is! String ||
+        version is! String ||
+        downloadUrl is! String ||
+        sha256 is! String) {
+      throw const FormatException('Invalid update state');
+    }
+    return _DownloadRecord(
+      tag: tag,
+      version: version,
+      downloadUrl: downloadUrl,
+      expectedSize: expectedSize is int ? expectedSize : null,
+      totalBytes: totalBytes is int ? totalBytes : null,
+      sha256: sha256,
+      etag: etag is String ? etag : null,
+      lastModified: lastModified is String ? lastModified : null,
+    );
+  }
+
+  final String tag;
+  final String version;
+  final String downloadUrl;
+  final int? expectedSize;
+  final int? totalBytes;
+  final String sha256;
+  final String? etag;
+  final String? lastModified;
+
+  String? get validator {
+    final entityTag = etag;
+    if (entityTag != null && entityTag.isNotEmpty) {
+      return entityTag;
+    }
+    final modified = lastModified;
+    if (modified != null && modified.isNotEmpty) {
+      return modified;
+    }
+    return null;
+  }
+
+  bool matchesRelease(UpdateRelease release, String checksum) {
+    return tag == release.tag &&
+        version == release.version &&
+        downloadUrl == release.downloadUrl.toString() &&
+        (release.assetSize == null || expectedSize == release.assetSize) &&
+        sha256.toLowerCase() == checksum.toLowerCase();
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'tag': tag,
+      'version': version,
+      'downloadUrl': downloadUrl,
+      'expectedSize': expectedSize,
+      'totalBytes': totalBytes,
+      'sha256': sha256,
+      'etag': etag,
+      'lastModified': lastModified,
+    };
+  }
+}
+
 abstract class AppUpdateService {
   Future<String> currentVersion();
 
   Future<UpdateCheckResult> checkForUpdate();
+
+  Future<UpdateRestoreResult> restoreUpdate(UpdateRelease release);
 
   Future<PreparedUpdate> downloadUpdate(
     UpdateRelease release, {
@@ -149,11 +237,23 @@ class GitHubUpdateService implements AppUpdateService {
   GitHubUpdateService({
     http.Client? client,
     this.repository = 'FlicHane/note-and-note',
-  }) : _clientOverride = client;
+    bool? androidOverride,
+    Directory? androidSupportDirectory,
+  }) : _clientOverride = client,
+       _androidOverride = androidOverride,
+       _androidSupportDirectory = androidSupportDirectory;
 
   final String repository;
   final http.Client? _clientOverride;
+  final bool? _androidOverride;
+  final Directory? _androidSupportDirectory;
   Future<http.Client>? _clientFuture;
+  Future<PreparedUpdate>? _activeDownload;
+  String? _activeDownloadKey;
+  UpdateDownloadProgress? _activeDownloadProgress;
+  ValueChanged<UpdateDownloadProgress>? _activeDownloadListener;
+
+  bool get _isAndroid => _androidOverride ?? Platform.isAndroid;
 
   Future<http.Client> get _client {
     return _clientFuture ??= _createClient();
@@ -232,6 +332,7 @@ class GitHubUpdateService implements AppUpdateService {
 
     final tag = (decoded['tag_name'] as String? ?? '').trim();
     final latest = _parseVersion(tag);
+    await _cleanupInstalledUpdates(current);
     if (latest.compareTo(AppVersion.parse(current)) <= 0) {
       return UpdateCheckResult(currentVersion: current);
     }
@@ -269,48 +370,151 @@ class GitHubUpdateService implements AppUpdateService {
   }
 
   @override
+  Future<UpdateRestoreResult> restoreUpdate(UpdateRelease release) async {
+    if (!_isAndroid) {
+      return const UpdateRestoreResult();
+    }
+    if (_activeDownloadKey == _downloadKey(release)) {
+      final progress = _activeDownloadProgress;
+      if (progress != null) {
+        return UpdateRestoreResult(progress: progress);
+      }
+    }
+    final files = await _updateFiles(release);
+    if (!await files.directory.exists()) {
+      return const UpdateRestoreResult();
+    }
+    final hasArchive = await files.archive.exists();
+    final hasPart = await files.part.exists();
+    if (!hasArchive && !hasPart) {
+      return const UpdateRestoreResult();
+    }
+    final record = await _readDownloadRecord(files.state);
+    if (hasPart &&
+        (record == null ||
+            !record.matchesRelease(release, record.sha256) ||
+            record.validator == null)) {
+      await _deleteIfExists(files.part);
+    }
+    if (!await files.archive.exists() && !await files.part.exists()) {
+      return const UpdateRestoreResult();
+    }
+    final expectedChecksum =
+        release.checksumSha256 ??
+        record?.sha256 ??
+        await _resolveChecksum(release);
+    return _restoreAndroidUpdate(release, files, expectedChecksum);
+  }
+
+  @override
   Future<PreparedUpdate> downloadUpdate(
     UpdateRelease release, {
     required ValueChanged<UpdateDownloadProgress> onProgress,
+  }) {
+    final key = _downloadKey(release);
+    final active = _activeDownload;
+    if (active != null && _activeDownloadKey == key) {
+      _activeDownloadListener = onProgress;
+      final progress = _activeDownloadProgress;
+      if (progress != null) {
+        onProgress(progress);
+      }
+      return active;
+    }
+
+    late final Future<PreparedUpdate> tracked;
+    tracked =
+        _downloadUpdate(
+          release,
+          onProgress: (progress) {
+            _activeDownloadProgress = progress;
+            _activeDownloadListener?.call(progress);
+            onProgress(progress);
+          },
+        ).whenComplete(() {
+          if (identical(_activeDownload, tracked)) {
+            _activeDownload = null;
+            _activeDownloadKey = null;
+            _activeDownloadProgress = null;
+            _activeDownloadListener = null;
+          }
+        });
+    _activeDownload = tracked;
+    _activeDownloadKey = key;
+    _activeDownloadProgress = null;
+    _activeDownloadListener = onProgress;
+    return tracked;
+  }
+
+  Future<PreparedUpdate> _downloadUpdate(
+    UpdateRelease release, {
+    required ValueChanged<UpdateDownloadProgress> onProgress,
   }) async {
-    if (!Platform.isWindows && !Platform.isAndroid) {
+    if (!Platform.isWindows && !_isAndroid) {
       throw const UpdateException('当前平台暂不支持应用内更新');
     }
 
     final expectedChecksum = await _resolveChecksum(release);
-    final temporaryDirectory = await getTemporaryDirectory();
-    final updateDirectory = Directory(
-      p.join(
-        temporaryDirectory.path,
-        'note_and_note_updates',
-        _safePathPart(release.tag),
-      ),
-    );
-    if (await updateDirectory.exists()) {
-      await updateDirectory.delete(recursive: true);
+    final files = await _updateFiles(release);
+    if (_isAndroid) {
+      await files.directory.create(recursive: true);
+      final restored = await _restoreAndroidUpdate(
+        release,
+        files,
+        expectedChecksum,
+      );
+      final prepared = restored.preparedUpdate;
+      if (prepared != null) {
+        final length = await files.archive.length();
+        onProgress(
+          UpdateDownloadProgress(
+            received: length,
+            total: release.assetSize ?? length,
+          ),
+        );
+        return prepared;
+      }
+    } else {
+      if (await files.directory.exists()) {
+        await files.directory.delete(recursive: true);
+      }
+      await files.directory.create(recursive: true);
     }
-    await updateDirectory.create(recursive: true);
 
     final fileName = _assetNameForPlatform();
-    final archive = File(p.join(updateDirectory.path, fileName));
-    await _downloadFile(
-      release.downloadUrl,
-      archive,
-      expectedSize: release.assetSize,
+    await _downloadToPart(
+      release,
+      files.part,
+      files.state,
+      expectedChecksum: expectedChecksum,
       onProgress: onProgress,
     );
-    await _verifyChecksum(archive, expectedChecksum);
+    try {
+      await _verifyChecksum(files.part, expectedChecksum);
+    } on UpdateException {
+      await _deleteIfExists(files.part);
+      await _deleteIfExists(files.state);
+      rethrow;
+    }
+    await _replaceFile(files.part, files.archive);
+    final archiveLength = await files.archive.length();
+    onProgress(
+      UpdateDownloadProgress(
+        received: archiveLength,
+        total: release.assetSize ?? archiveLength,
+      ),
+    );
 
-    if (Platform.isAndroid) {
+    if (_isAndroid) {
       return PreparedUpdate(
         release: release,
-        payloadPath: archive.path,
+        payloadPath: files.archive.path,
         fileName: fileName,
       );
     }
 
     final stagingDirectory = Directory(
-      p.join(updateDirectory.path, 'extracted'),
+      p.join(files.directory.path, 'extracted'),
     );
     await stagingDirectory.create(recursive: true);
     final extraction = await Process.run(
@@ -325,7 +529,7 @@ class GitHubUpdateService implements AppUpdateService {
             '-DestinationPath \$env:NOTE_UPDATE_STAGE -Force',
       ],
       environment: {
-        'NOTE_UPDATE_ARCHIVE': archive.path,
+        'NOTE_UPDATE_ARCHIVE': files.archive.path,
         'NOTE_UPDATE_STAGE': stagingDirectory.path,
       },
       includeParentEnvironment: true,
@@ -345,13 +549,13 @@ class GitHubUpdateService implements AppUpdateService {
     );
   }
 
+  static String _downloadKey(UpdateRelease release) {
+    return '${release.tag}|${release.downloadUrl}';
+  }
+
   @override
   Future<UpdateInstallOutcome> installUpdate(PreparedUpdate update) async {
-    if (Platform.isWindows) {
-      await _launchWindowsUpdater(update);
-      return UpdateInstallOutcome.restarting;
-    }
-    if (Platform.isAndroid) {
+    if (_isAndroid) {
       final outcome = await _updateChannel.invokeMethod<String>('installApk', {
         'path': update.payloadPath,
       });
@@ -360,6 +564,10 @@ class GitHubUpdateService implements AppUpdateService {
         'permission_required' => UpdateInstallOutcome.permissionRequired,
         _ => throw const UpdateException('Android 安装器没有正常启动'),
       };
+    }
+    if (Platform.isWindows) {
+      await _launchWindowsUpdater(update);
+      return UpdateInstallOutcome.restarting;
     }
     throw const UpdateException('当前平台暂不支持应用内更新');
   }
@@ -398,48 +606,142 @@ class GitHubUpdateService implements AppUpdateService {
     }
   }
 
-  Future<void> _downloadFile(
-    Uri uri,
-    File destination, {
-    required int? expectedSize,
-    required ValueChanged<UpdateDownloadProgress> onProgress,
-  }) async {
-    if (expectedSize != null && expectedSize >= _parallelDownloadThreshold) {
-      var supportsParallel = false;
-      try {
-        supportsParallel = await _supportsParallelDownload(uri, expectedSize);
-      } on Exception {
-        supportsParallel = false;
-      }
-      if (supportsParallel) {
-        try {
-          await _downloadParallel(
-            uri,
-            destination,
-            total: expectedSize,
-            onProgress: onProgress,
-          );
-          return;
-        } on Exception {
-          onProgress(UpdateDownloadProgress(received: 0, total: expectedSize));
-        }
-      }
-    }
-    await _downloadSingle(
-      uri,
-      destination,
-      expectedSize: expectedSize,
-      onProgress: onProgress,
+  Future<({Directory directory, File archive, File part, File state})>
+  _updateFiles(UpdateRelease release) async {
+    final isAndroid = _isAndroid;
+    final root = isAndroid
+        ? (_androidSupportDirectory ?? await getApplicationSupportDirectory())
+        : await getTemporaryDirectory();
+    final directory = Directory(
+      p.join(
+        root.path,
+        isAndroid ? _androidUpdatesDirectoryName : _windowsUpdatesDirectoryName,
+        _safePathPart(release.tag),
+      ),
+    );
+    final archive = File(p.join(directory.path, _assetNameForPlatform()));
+    return (
+      directory: directory,
+      archive: archive,
+      part: File('${archive.path}.part'),
+      state: File(p.join(directory.path, _downloadStateFileName)),
     );
   }
 
-  Future<void> _downloadSingle(
-    Uri uri,
-    File destination, {
-    required int? expectedSize,
+  Future<UpdateRestoreResult> _restoreAndroidUpdate(
+    UpdateRelease release,
+    ({Directory directory, File archive, File part, File state}) files,
+    String expectedChecksum,
+  ) async {
+    final record = await _readDownloadRecord(files.state);
+    if (await files.archive.exists()) {
+      final length = await files.archive.length();
+      final sizeMatches =
+          release.assetSize == null || length == release.assetSize;
+      if (sizeMatches) {
+        try {
+          await _verifyChecksum(files.archive, expectedChecksum);
+          return UpdateRestoreResult(
+            preparedUpdate: PreparedUpdate(
+              release: release,
+              payloadPath: files.archive.path,
+              fileName: p.basename(files.archive.path),
+            ),
+            progress: UpdateDownloadProgress(
+              received: length,
+              total: release.assetSize ?? length,
+            ),
+          );
+        } on UpdateException {
+          await _deleteIfExists(files.archive);
+        }
+      } else {
+        await _deleteIfExists(files.archive);
+      }
+    }
+    if (!await files.part.exists()) {
+      return const UpdateRestoreResult();
+    }
+    if (record == null ||
+        !record.matchesRelease(release, expectedChecksum) ||
+        record.validator == null) {
+      await _deleteIfExists(files.part);
+      return const UpdateRestoreResult();
+    }
+    final length = await files.part.length();
+    final total = release.assetSize ?? record.totalBytes;
+    if (total != null && length > total) {
+      await _deleteIfExists(files.part);
+      await _deleteIfExists(files.state);
+      return const UpdateRestoreResult();
+    }
+    if (total != null && length == total) {
+      try {
+        await _verifyChecksum(files.part, expectedChecksum);
+        await _replaceFile(files.part, files.archive);
+        return UpdateRestoreResult(
+          preparedUpdate: PreparedUpdate(
+            release: release,
+            payloadPath: files.archive.path,
+            fileName: p.basename(files.archive.path),
+          ),
+          progress: UpdateDownloadProgress(received: length, total: total),
+        );
+      } on UpdateException {
+        await _deleteIfExists(files.part);
+        await _deleteIfExists(files.state);
+        return const UpdateRestoreResult();
+      }
+    }
+    if (length == 0) {
+      await _deleteIfExists(files.part);
+      return const UpdateRestoreResult();
+    }
+    return UpdateRestoreResult(
+      progress: UpdateDownloadProgress(received: length, total: total),
+    );
+  }
+
+  Future<void> _downloadToPart(
+    UpdateRelease release,
+    File part,
+    File stateFile, {
+    required String expectedChecksum,
     required ValueChanged<UpdateDownloadProgress> onProgress,
+    bool allowResume = true,
   }) async {
-    final request = http.Request('GET', uri)..headers.addAll(_downloadHeaders);
+    var record = await _readDownloadRecord(stateFile);
+    var offset = 0;
+    if (allowResume &&
+        await part.exists() &&
+        record != null &&
+        record.matchesRelease(release, expectedChecksum) &&
+        record.validator != null) {
+      offset = await part.length();
+      final total = release.assetSize ?? record.totalBytes;
+      if (offset > 0 && (total == null || offset <= total)) {
+        onProgress(UpdateDownloadProgress(received: offset, total: total));
+        if (total != null && offset == total) {
+          return;
+        }
+      } else {
+        await _deleteIfExists(part);
+        await _deleteIfExists(stateFile);
+        record = null;
+        offset = 0;
+      }
+    } else {
+      await _deleteIfExists(part);
+      await _deleteIfExists(stateFile);
+      record = null;
+    }
+
+    final request = http.Request('GET', release.downloadUrl)
+      ..headers.addAll(_downloadHeaders);
+    if (offset > 0) {
+      request.headers[HttpHeaders.rangeHeader] = 'bytes=$offset-';
+      request.headers['if-range'] = record!.validator!;
+    }
     final client = await _client;
     final http.StreamedResponse response;
     try {
@@ -448,14 +750,92 @@ class GitHubUpdateService implements AppUpdateService {
           .timeout(const Duration(seconds: 30));
     } on TimeoutException {
       throw const UpdateException('连接下载地址超时，请稍后重试');
+    } on SocketException {
+      throw const UpdateException('无法连接下载地址，请检查网络');
+    } on http.ClientException catch (error) {
+      throw UpdateException('无法连接下载地址：${error.message}');
     }
-    if (response.statusCode != HttpStatus.ok) {
+
+    int? total;
+    var writeOffset = offset;
+    if (response.statusCode == HttpStatus.partialContent) {
+      final range = _parseContentRange(
+        response.headers[HttpHeaders.contentRangeHeader],
+      );
+      total = release.assetSize ?? range?.total ?? record?.totalBytes;
+      final rangeMatches =
+          range != null &&
+          range.start == offset &&
+          (release.assetSize == null || range.total == release.assetSize);
+      if (offset == 0 || !rangeMatches) {
+        await _cancelResponse(response);
+        await _deleteIfExists(part);
+        await _deleteIfExists(stateFile);
+        if (!allowResume) {
+          throw const UpdateException('下载服务器返回了错误的续传范围');
+        }
+        return _downloadToPart(
+          release,
+          part,
+          stateFile,
+          expectedChecksum: expectedChecksum,
+          onProgress: onProgress,
+          allowResume: false,
+        );
+      }
+      record = _newDownloadRecord(
+        release,
+        expectedChecksum,
+        response.headers,
+        total,
+        fallback: record,
+      );
+      await _writeDownloadRecord(stateFile, record);
+      onProgress(UpdateDownloadProgress(received: offset, total: total));
+    } else if (response.statusCode == HttpStatus.ok) {
+      total = response.contentLength ?? release.assetSize;
+      if (offset > 0) {
+        await _deleteIfExists(part);
+        await _deleteIfExists(stateFile);
+      }
+      record = _newDownloadRecord(
+        release,
+        expectedChecksum,
+        response.headers,
+        total,
+      );
+      await _writeDownloadRecord(stateFile, record);
+      writeOffset = 0;
+      onProgress(UpdateDownloadProgress(received: 0, total: total));
+    } else if (response.statusCode == HttpStatus.requestedRangeNotSatisfiable) {
+      await _cancelResponse(response);
+      final knownTotal = release.assetSize ?? record?.totalBytes;
+      if (offset > 0 && knownTotal != null && offset == knownTotal) {
+        onProgress(UpdateDownloadProgress(received: offset, total: knownTotal));
+        return;
+      }
+      await _deleteIfExists(part);
+      await _deleteIfExists(stateFile);
+      if (!allowResume) {
+        throw const UpdateException('下载续传失败，请重试');
+      }
+      return _downloadToPart(
+        release,
+        part,
+        stateFile,
+        expectedChecksum: expectedChecksum,
+        onProgress: onProgress,
+        allowResume: false,
+      );
+    } else {
+      await _cancelResponse(response);
       throw UpdateException('下载安装包失败：GitHub 返回 ${response.statusCode}');
     }
 
-    final total = response.contentLength ?? expectedSize;
-    final sink = destination.openWrite();
-    var received = 0;
+    final sink = part.openWrite(
+      mode: writeOffset > 0 ? FileMode.append : FileMode.write,
+    );
+    var received = writeOffset;
     var lastPercent = -1;
     try {
       await for (final chunk in response.stream.timeout(
@@ -477,6 +857,10 @@ class GitHubUpdateService implements AppUpdateService {
       await sink.flush();
     } on TimeoutException {
       throw const UpdateException('下载安装包超时，请检查网络后重试');
+    } on SocketException {
+      throw const UpdateException('下载安装包中断，请检查网络后重试');
+    } on http.ClientException catch (error) {
+      throw UpdateException('下载安装包中断：${error.message}');
     } finally {
       await sink.close();
     }
@@ -486,199 +870,108 @@ class GitHubUpdateService implements AppUpdateService {
     onProgress(UpdateDownloadProgress(received: received, total: total));
   }
 
-  Future<bool> _supportsParallelDownload(Uri uri, int expectedSize) async {
-    final request = http.Request('GET', uri)
-      ..headers.addAll(_downloadHeaders)
-      ..headers[HttpHeaders.rangeHeader] = 'bytes=0-0';
-    final client = await _client;
-    final response = await client
-        .send(request)
-        .timeout(const Duration(seconds: 20));
-    if (response.statusCode != HttpStatus.partialContent) {
-      await response.stream.listen((_) {}).cancel();
-      return false;
-    }
-    await response.stream.drain<void>();
-    final contentRange = response.headers[HttpHeaders.contentRangeHeader] ?? '';
-    final match = RegExp(r'^bytes 0-0/(\d+)$').firstMatch(contentRange.trim());
-    if (match == null) {
-      return false;
-    }
-    return int.tryParse(match.group(1)!) == expectedSize;
+  Future<void> _cancelResponse(http.StreamedResponse response) async {
+    await response.stream.listen((_) {}).cancel();
   }
 
-  Future<void> _downloadParallel(
-    Uri uri,
-    File destination, {
-    required int total,
-    required ValueChanged<UpdateDownloadProgress> onProgress,
-  }) async {
-    final targetChunks = (total / _parallelChunkTargetBytes).ceil();
-    final chunkCount = math.min(
-      _parallelMaxChunks,
-      math.max(_parallelMinChunks, targetChunks),
+  _DownloadRecord _newDownloadRecord(
+    UpdateRelease release,
+    String expectedChecksum,
+    Map<String, String> headers,
+    int? total, {
+    _DownloadRecord? fallback,
+  }) {
+    return _DownloadRecord(
+      tag: release.tag,
+      version: release.version,
+      downloadUrl: release.downloadUrl.toString(),
+      expectedSize: release.assetSize,
+      totalBytes: total ?? fallback?.totalBytes,
+      sha256: expectedChecksum.toLowerCase(),
+      etag: headers['etag'] ?? fallback?.etag,
+      lastModified: headers['last-modified'] ?? fallback?.lastModified,
     );
-    final chunkSize = (total / chunkCount).ceil();
-    final ranges = <({int start, int end})>[];
-    final parts = <File>[];
-    for (var index = 0; index < chunkCount; index++) {
-      final start = index * chunkSize;
-      if (start >= total) {
-        break;
-      }
-      final end = math.min(total - 1, start + chunkSize - 1);
-      ranges.add((start: start, end: end));
-      parts.add(File('${destination.path}.part$index'));
-    }
+  }
 
-    final receivedByChunk = List<int>.filled(ranges.length, 0);
-    var received = 0;
-    var lastPercent = -1;
-
-    void reportProgress(int index, int length) {
-      receivedByChunk[index] += length;
-      received += length;
-      final percent = (received * 100 / total).floor().clamp(0, 100);
-      if (percent != lastPercent) {
-        lastPercent = percent;
-        onProgress(UpdateDownloadProgress(received: received, total: total));
-      }
-    }
-
-    void resetChunkProgress(int index) {
-      received -= receivedByChunk[index];
-      receivedByChunk[index] = 0;
-      final percent = (received * 100 / total).floor().clamp(0, 100);
-      if (percent != lastPercent) {
-        lastPercent = percent;
-        onProgress(UpdateDownloadProgress(received: received, total: total));
-      }
-    }
-
-    var nextChunk = 0;
-    Future<void> runWorker() async {
-      while (true) {
-        final index = nextChunk;
-        if (index >= ranges.length) {
-          return;
-        }
-        nextChunk = index + 1;
-        await _downloadRangeWithRetry(
-          uri,
-          parts[index],
-          start: ranges[index].start,
-          end: ranges[index].end,
-          onChunk: (length) => reportProgress(index, length),
-          onReset: () => resetChunkProgress(index),
-        );
-      }
-    }
-
+  Future<_DownloadRecord?> _readDownloadRecord(File file) async {
     try {
-      for (final part in parts) {
-        await _deleteIfExists(part);
+      if (!await file.exists()) {
+        return null;
       }
-      final workerCount = math.min(_parallelDownloadWorkers, ranges.length);
-      await Future.wait([for (var i = 0; i < workerCount; i++) runWorker()]);
-      if (received != total) {
-        throw UpdateException('分段下载数据不完整：$received/$total 字节');
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is! Map<String, dynamic>) {
+        return null;
       }
-
-      final sink = destination.openWrite();
-      try {
-        for (final part in parts) {
-          await sink.addStream(part.openRead());
-        }
-        await sink.flush();
-      } finally {
-        await sink.close();
-      }
-      onProgress(UpdateDownloadProgress(received: received, total: total));
-    } finally {
-      for (final part in parts) {
-        await _deleteIfExists(part);
-      }
+      return _DownloadRecord.fromJson(decoded);
+    } on Object {
+      return null;
     }
   }
 
-  Future<void> _downloadRangeWithRetry(
-    Uri uri,
-    File destination, {
-    required int start,
-    required int end,
-    required ValueChanged<int> onChunk,
-    required VoidCallback onReset,
-  }) async {
-    Object? lastError;
-    for (var attempt = 0; attempt < 2; attempt++) {
-      if (attempt > 0) {
-        onReset();
-      }
-      try {
-        await _downloadRange(
-          uri,
-          destination,
-          start: start,
-          end: end,
-          onChunk: onChunk,
-        );
-        return;
-      } on Exception catch (error) {
-        lastError = error;
-      }
+  Future<void> _writeDownloadRecord(File file, _DownloadRecord record) async {
+    final temporary = File('${file.path}.tmp');
+    await temporary.writeAsString(jsonEncode(record.toJson()), flush: true);
+    try {
+      await temporary.rename(file.path);
+    } on FileSystemException {
+      await _deleteIfExists(file);
+      await temporary.rename(file.path);
     }
-    if (lastError is UpdateException) {
-      throw lastError;
-    }
-    throw UpdateException('下载安装包分段失败：$lastError');
   }
 
-  Future<void> _downloadRange(
-    Uri uri,
-    File destination, {
-    required int start,
-    required int end,
-    required ValueChanged<int> onChunk,
-  }) async {
-    final request = http.Request('GET', uri)
-      ..headers.addAll(_downloadHeaders)
-      ..headers[HttpHeaders.rangeHeader] = 'bytes=$start-$end';
-    final client = await _client;
-    final response = await client
-        .send(request)
-        .timeout(const Duration(seconds: 30));
-    if (response.statusCode != HttpStatus.partialContent) {
-      await response.stream.listen((_) {}).cancel();
-      throw UpdateException('下载服务器不支持分段下载：${response.statusCode}');
+  ({int start, int end, int? total})? _parseContentRange(String? header) {
+    if (header == null) {
+      return null;
     }
-    final contentRange = response.headers[HttpHeaders.contentRangeHeader] ?? '';
     final match = RegExp(
-      r'^bytes (\d+)-(\d+)/(\d+)$',
-    ).firstMatch(contentRange.trim());
-    if (match == null ||
-        int.tryParse(match.group(1)!) != start ||
-        int.tryParse(match.group(2)!) != end) {
-      await response.stream.listen((_) {}).cancel();
-      throw const UpdateException('下载服务器返回了错误的分段范围');
+      r'^bytes (\d+)-(\d+)/(\d+|\*)$',
+    ).firstMatch(header.trim());
+    if (match == null) {
+      return null;
     }
+    return (
+      start: int.parse(match.group(1)!),
+      end: int.parse(match.group(2)!),
+      total: match.group(3) == '*' ? null : int.parse(match.group(3)!),
+    );
+  }
 
-    final expectedLength = end - start + 1;
-    final sink = destination.openWrite();
-    var received = 0;
-    try {
-      await for (final chunk in response.stream.timeout(
-        const Duration(seconds: 30),
-      )) {
-        sink.add(chunk);
-        received += chunk.length;
-        onChunk(chunk.length);
-      }
-      await sink.flush();
-    } finally {
-      await sink.close();
+  Future<void> _replaceFile(File source, File destination) async {
+    await _deleteIfExists(destination);
+    await source.rename(destination.path);
+  }
+
+  Future<void> _cleanupInstalledUpdates(String currentVersion) async {
+    if (!_isAndroid) {
+      return;
     }
-    if (received != expectedLength) {
-      throw UpdateException('安装包分段不完整：$received/$expectedLength 字节');
+    try {
+      final supportDirectory =
+          _androidSupportDirectory ?? await getApplicationSupportDirectory();
+      final updatesDirectory = Directory(
+        p.join(supportDirectory.path, _androidUpdatesDirectoryName),
+      );
+      if (!await updatesDirectory.exists()) {
+        return;
+      }
+      final current = AppVersion.parse(currentVersion);
+      await for (final entity in updatesDirectory.list(followLinks: false)) {
+        if (entity is! Directory) {
+          continue;
+        }
+        final record = await _readDownloadRecord(
+          File(p.join(entity.path, _downloadStateFileName)),
+        );
+        if (record == null) {
+          continue;
+        }
+        final version = AppVersion.parse(record.version);
+        if (version.compareTo(current) <= 0) {
+          await entity.delete(recursive: true);
+        }
+      }
+    } on Object {
+      return;
     }
   }
 
@@ -827,12 +1120,12 @@ class GitHubUpdateService implements AppUpdateService {
     return uri;
   }
 
-  static String _assetNameForPlatform() {
+  String _assetNameForPlatform() {
+    if (_isAndroid) {
+      return _androidAssetName;
+    }
     if (Platform.isWindows) {
       return _windowsAssetName;
-    }
-    if (Platform.isAndroid) {
-      return _androidAssetName;
     }
     throw const UpdateException('当前平台暂不支持应用内更新');
   }
