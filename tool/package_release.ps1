@@ -31,6 +31,180 @@ function Write-Checksum([string]$FilePath) {
     Set-Content -LiteralPath "$FilePath.sha256" -Value "$hash  $fileName" -Encoding ascii
 }
 
+function Get-FullDirectoryPath([string]$Path) {
+    return [System.IO.Path]::GetFullPath($Path).TrimEnd(
+        [char[]]@(
+            [System.IO.Path]::DirectorySeparatorChar,
+            [System.IO.Path]::AltDirectorySeparatorChar
+        )
+    )
+}
+
+function Test-ChildPath([string]$Path, [string]$ParentPath) {
+    $fullPath = Get-FullDirectoryPath $Path
+    $fullParent = Get-FullDirectoryPath $ParentPath
+    $prefix = $fullParent + [System.IO.Path]::DirectorySeparatorChar
+    return $fullPath.StartsWith(
+        $prefix,
+        [StringComparison]::OrdinalIgnoreCase
+    )
+}
+
+function Copy-DirectoryTree(
+    [string]$SourceDirectory,
+    [string]$DestinationDirectory
+) {
+    $source = Get-FullDirectoryPath $SourceDirectory
+    $destination = Get-FullDirectoryPath $DestinationDirectory
+    New-Item -ItemType Directory -Path $destination -Force | Out-Null
+    Get-ChildItem -LiteralPath $source -Force | ForEach-Object {
+        $target = Join-Path $destination $_.Name
+        if ($_.PSIsContainer) {
+            Copy-DirectoryTree -SourceDirectory $_.FullName `
+                -DestinationDirectory $target
+        } else {
+            Copy-Item -LiteralPath $_.FullName -Destination $target -Force
+        }
+    }
+}
+
+function Assert-FileManifest(
+    [string]$SourceDirectory,
+    [string]$DestinationDirectory
+) {
+    $source = Get-FullDirectoryPath $SourceDirectory
+    $destination = Get-FullDirectoryPath $DestinationDirectory
+    Get-ChildItem -LiteralPath $source -Recurse -File -Force |
+        ForEach-Object {
+            $relativePath = $_.FullName.Substring($source.Length).TrimStart('\')
+            $copiedPath = Join-Path $destination $relativePath
+            if (-not (Test-Path -LiteralPath $copiedPath -PathType Leaf)) {
+                throw "交付目录缺少文件：$relativePath"
+            }
+            $sourceHash = (
+                Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256
+            ).Hash
+            $copiedHash = (
+                Get-FileHash -LiteralPath $copiedPath -Algorithm SHA256
+            ).Hash
+            if ($sourceHash -ne $copiedHash) {
+                throw "交付文件校验失败：$relativePath"
+            }
+        }
+}
+
+function Assert-DeliveryTargetClosed([string]$TargetDirectory) {
+    $target = Get-FullDirectoryPath $TargetDirectory
+    $prefix = $target + [System.IO.Path]::DirectorySeparatorChar
+    $running = @(
+        Get-CimInstance Win32_Process | Where-Object {
+            $executablePath = $_.ExecutablePath
+            -not [string]::IsNullOrWhiteSpace($executablePath) -and
+                $executablePath.StartsWith(
+                    $prefix,
+                    [StringComparison]::OrdinalIgnoreCase
+                )
+        }
+    )
+    if ($running.Count -gt 0) {
+        $details = (
+            $running |
+                ForEach-Object { "$($_.Name) (PID $($_.ProcessId))" }
+        ) -join ', '
+        throw "目标程序正在运行，请先关闭：$details"
+    }
+}
+
+function Remove-DirectoryTreeInside(
+    [string]$Directory,
+    [string]$ParentDirectory
+) {
+    $directoryPath = Get-FullDirectoryPath $Directory
+    $parentPath = Get-FullDirectoryPath $ParentDirectory
+    if (-not (Test-ChildPath $directoryPath $parentPath)) {
+        throw "拒绝清理交付父目录之外的路径：$directoryPath"
+    }
+    if (Test-Path -LiteralPath $directoryPath) {
+        Remove-Item -LiteralPath $directoryPath -Recurse -Force
+    }
+}
+
+function Update-WindowsDelivery(
+    [string]$SourceDirectory,
+    [string]$TargetDirectory
+) {
+    $source = Get-FullDirectoryPath $SourceDirectory
+    $target = Get-FullDirectoryPath $TargetDirectory
+    $parent = [System.IO.Path]::GetDirectoryName($target)
+    $leaf = [System.IO.Path]::GetFileName($target)
+    if ([string]::IsNullOrWhiteSpace($parent) -or
+        [string]::IsNullOrWhiteSpace($leaf)) {
+        throw "Windows 交付目录无效：$TargetDirectory"
+    }
+
+    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    Assert-DeliveryTargetClosed $target
+    $hadTarget = Test-Path -LiteralPath $target
+    if ($hadTarget -and
+        -not (Test-Path -LiteralPath $target -PathType Container)) {
+        throw "Windows 交付目标不是目录：$target"
+    }
+
+    $token = [Guid]::NewGuid().ToString('N')
+    $staging = Join-Path $parent ".$leaf.staging-$token"
+    $backup = Join-Path $parent ".$leaf.backup-$token"
+    try {
+        New-Item -ItemType Directory -Path $staging | Out-Null
+        if ($hadTarget) {
+            Copy-DirectoryTree -SourceDirectory $target `
+                -DestinationDirectory $staging
+        }
+        Copy-DirectoryTree -SourceDirectory $source `
+            -DestinationDirectory $staging
+        Assert-FileManifest -SourceDirectory $source `
+            -DestinationDirectory $staging
+        Assert-DeliveryTargetClosed $target
+
+        if ($hadTarget) {
+            Move-Item -LiteralPath $target -Destination $backup
+            try {
+                Move-Item -LiteralPath $staging -Destination $target
+            } catch {
+                $swapError = $_.Exception.Message
+                try {
+                    if ((Test-Path -LiteralPath $backup) -and
+                        -not (Test-Path -LiteralPath $target)) {
+                        Move-Item -LiteralPath $backup -Destination $target
+                    }
+                } catch {
+                    throw "安装目录切换失败，且无法恢复原目录。备份位于 $backup。" +
+                        "切换错误：$swapError；回滚错误：$($_.Exception.Message)"
+                }
+                throw "安装目录切换失败，已恢复原目录：$swapError"
+            }
+        } else {
+            Move-Item -LiteralPath $staging -Destination $target
+        }
+
+        if ($hadTarget -and (Test-Path -LiteralPath $backup)) {
+            try {
+                Remove-DirectoryTreeInside $backup $parent
+            } catch {
+                Write-Warning "旧版本备份未能清理：$backup。$($_.Exception.Message)"
+            }
+        }
+    } catch {
+        if (Test-Path -LiteralPath $staging) {
+            try {
+                Remove-DirectoryTreeInside $staging $parent
+            } catch {
+                Write-Warning "临时交付目录未能清理：$staging。$($_.Exception.Message)"
+            }
+        }
+        throw
+    }
+}
+
 $flutterPath = Resolve-FlutterPath
 $versionLine = Select-String -LiteralPath (Join-Path $projectRoot 'pubspec.yaml') -Pattern '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+$'
 if ($null -eq $versionLine) {
@@ -38,7 +212,8 @@ if ($null -eq $versionLine) {
 }
 $releaseVersion = $versionLine.Matches[0].Groups[1].Value
 $outputDirectory = Join-Path $projectRoot 'build\github-release'
-if ($Platform -eq 'all' -and (Test-Path -LiteralPath $outputDirectory)) {
+# 每次打包都清空输出目录，避免残留上一版本或其他平台的资产。
+if (Test-Path -LiteralPath $outputDirectory) {
     $resolvedOutput = (Resolve-Path -LiteralPath $outputDirectory).Path
     $expectedPrefix = $projectRoot.TrimEnd('\') + '\'
     if (-not $resolvedOutput.StartsWith($expectedPrefix, [StringComparison]::OrdinalIgnoreCase)) {
@@ -89,8 +264,8 @@ if (-not $SkipDelivery) {
             $deliveryIssues.Add($message)
         } else {
             try {
-                New-Item -ItemType Directory -Path $deliveryTarget -Force | Out-Null
-                Copy-Item -Path (Join-Path $windowsRelease '*') -Destination $deliveryTarget -Recurse -Force
+                Update-WindowsDelivery -SourceDirectory $windowsRelease `
+                    -TargetDirectory $deliveryTarget
                 Write-Host "Windows 已更新到：$deliveryTarget"
             } catch {
                 $message = "Windows 本机交付失败：$($_.Exception.Message)"
@@ -115,11 +290,12 @@ if (-not $SkipDelivery) {
     Write-Host '已跳过本机交付复制'
 }
 
+Write-Host "GitHub Release 资产位于：$outputDirectory"
+
 if ($deliveryIssues.Count -gt 0) {
     Write-Warning 'GitHub Release 资产已生成，但本机交付存在待处理项：'
     foreach ($issue in $deliveryIssues) {
         Write-Warning "- $issue"
     }
+    throw '本机交付未完成，GitHub Release 资产不受影响，请修复上述问题后重试。'
 }
-
-Write-Host "GitHub Release 资产位于：$outputDirectory"
