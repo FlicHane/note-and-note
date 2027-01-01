@@ -871,10 +871,16 @@ class _CardWidgetState extends State<CardWidget> {
           Row(
             children: [
               Expanded(
-                child: Text(
-                  'Ctrl+Enter',
-                  style: FluentType.caption.copyWith(
-                    color: AppPalette.muted.withValues(alpha: 0.78),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Ctrl+Enter',
+                    maxLines: 1,
+                    softWrap: false,
+                    style: FluentType.caption.copyWith(
+                      color: AppPalette.muted.withValues(alpha: 0.78),
+                    ),
                   ),
                 ),
               ),
