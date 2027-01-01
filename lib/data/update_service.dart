@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
@@ -1026,44 +1027,14 @@ class GitHubUpdateService implements AppUpdateService {
         'backup_${DateTime.now().microsecondsSinceEpoch}',
       ),
     );
-    final script = File(p.join(updaterDirectory.path, 'update.ps1'));
-    await script.writeAsString(_windowsUpdaterScript, flush: true);
-
-    final powershell = p.join(
-      Platform.environment['SystemRoot'] ?? r'C:\Windows',
-      'System32',
-      'WindowsPowerShell',
-      'v1.0',
-      'powershell.exe',
-    );
-    // Do not start PowerShell detached: on Windows it exits immediately
-    // without running the script. A regular child process keeps running
-    // after this application exits.
-    await Process.start(
-      powershell,
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-WindowStyle',
-        'Hidden',
-        '-File',
-        script.path,
-        '-ParentPid',
-        pid.toString(),
-        '-SourceDir',
-        update.payloadPath,
-        '-TargetDir',
-        targetDirectory.path,
-        '-Executable',
-        p.basename(executable.path),
-        '-BackupDir',
-        backupDirectory.path,
-        '-LogPath',
-        p.join(updaterDirectory.path, 'update.log'),
-      ],
-      workingDirectory: updaterDirectory.path,
+    await startWindowsUpdaterScript(
+      parentPid: pid,
+      sourceDir: update.payloadPath,
+      targetDir: targetDirectory.path,
+      executable: p.basename(executable.path),
+      backupDir: backupDirectory.path,
+      logPath: p.join(updaterDirectory.path, 'update.log'),
+      scriptDirectory: updaterDirectory.path,
     );
   }
 
@@ -1151,6 +1122,57 @@ class GitHubUpdateService implements AppUpdateService {
     }
     return null;
   }
+}
+
+/// 把更新脚本写入 [scriptDirectory]，再启动一个 PowerShell 进程执行它。
+///
+/// 脚本会等进程 [parentPid] 退出后，用 [sourceDir] 覆盖 [targetDir]，
+/// 并重新启动其中的 [executable]。
+@visibleForTesting
+Future<void> startWindowsUpdaterScript({
+  required int parentPid,
+  required String sourceDir,
+  required String targetDir,
+  required String executable,
+  required String backupDir,
+  required String logPath,
+  required String scriptDirectory,
+}) async {
+  final script = File(p.join(scriptDirectory, 'update.ps1'));
+  await script.writeAsString(_windowsUpdaterScript, flush: true);
+
+  final powershell = p.join(
+    Platform.environment['SystemRoot'] ?? r'C:\Windows',
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  );
+  // Do not start PowerShell detached: on Windows it exits immediately
+  // without running the script. A regular child process keeps running
+  // after this application exits.
+  await Process.start(powershell, [
+    '-NoProfile',
+    '-NonInteractive',
+    '-ExecutionPolicy',
+    'Bypass',
+    '-WindowStyle',
+    'Hidden',
+    '-File',
+    script.path,
+    '-ParentPid',
+    parentPid.toString(),
+    '-SourceDir',
+    sourceDir,
+    '-TargetDir',
+    targetDir,
+    '-Executable',
+    executable,
+    '-BackupDir',
+    backupDir,
+    '-LogPath',
+    logPath,
+  ], workingDirectory: scriptDirectory);
 }
 
 const _windowsUpdaterScript = r'''
