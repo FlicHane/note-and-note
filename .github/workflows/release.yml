@@ -4,7 +4,6 @@ on:
   push:
     tags:
       - 'v*'
-  workflow_dispatch:
 
 permissions:
   contents: write
@@ -14,7 +13,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate release tag and versions
+        id: version
+        shell: bash
+        run: |
+          version="$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+$/\1/p' pubspec.yaml)"
+          if [ -z "$version" ]; then
+            echo "pubspec.yaml 中缺少有效的 version: x.y.z+n" >&2
+            exit 1
+          fi
+
+          app_version="$(sed -nE "s/^const appVersion = String.fromEnvironment\('APP_VERSION', defaultValue: '([0-9]+\.[0-9]+\.[0-9]+)'\);$/\1/p" lib/app_version.dart)"
+          if [ -z "$app_version" ]; then
+            echo "lib/app_version.dart 中缺少有效的默认版本号" >&2
+            exit 1
+          fi
+          if [ "$app_version" != "$version" ]; then
+            echo "版本号不一致：pubspec.yaml=$version，lib/app_version.dart=$app_version" >&2
+            exit 1
+          fi
+
+          expected_tag="v$version"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ] || [ "${GITHUB_REF_NAME}" != "$expected_tag" ]; then
+            echo "发布标签必须为 ${expected_tag}，当前为 ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   windows:
+    needs: preflight
     runs-on: windows-2022
     steps:
       - name: Checkout repository
@@ -33,22 +69,11 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Extract release version
-        shell: pwsh
-        run: |
-          $versionLine = Select-String -LiteralPath pubspec.yaml `
-            -Pattern '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+$'
-          if ($null -eq $versionLine) {
-            throw 'pubspec.yaml 中缺少有效的 version: x.y.z+n'
-          }
-          "RELEASE_VERSION=$($versionLine.Matches[0].Groups[1].Value)" |
-            Out-File -FilePath $Env:GITHUB_ENV -Encoding utf8 -Append
-
       - name: Install dependencies
         run: flutter pub get
 
       - name: Build Windows release
-        run: flutter build windows --release "--dart-define=APP_VERSION=${{ env.RELEASE_VERSION }}"
+        run: flutter build windows --release "--dart-define=APP_VERSION=${{ needs.preflight.outputs.version }}"
 
       - name: Package Windows release
         shell: pwsh
@@ -73,6 +98,7 @@ jobs:
           if-no-files-found: error
 
   android:
+    needs: preflight
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -91,20 +117,11 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Extract release version
-        run: |
-          version="$(sed -n 's/^version:[[:space:]]*\([0-9][0-9.]*\)+[0-9][0-9]*$/\1/p' pubspec.yaml)"
-          if [ -z "$version" ]; then
-            echo "pubspec.yaml 中缺少有效的 version: x.y.z+n" >&2
-            exit 1
-          fi
-          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
-
       - name: Install dependencies
         run: flutter pub get
 
       - name: Build Android release
-        run: flutter build apk --release "--dart-define=APP_VERSION=${{ env.RELEASE_VERSION }}"
+        run: flutter build apk --release "--dart-define=APP_VERSION=${{ needs.preflight.outputs.version }}"
 
       - name: Package Android release
         run: |
