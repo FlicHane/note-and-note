@@ -18,6 +18,7 @@ const _androidAssetName = 'Note-and-Note-Android.apk';
 const _androidUpdatesDirectoryName = 'updates';
 const _windowsUpdatesDirectoryName = 'note_and_note_updates';
 const _downloadStateFileName = 'state.json';
+const _androidDownloadProxyPrefix = 'https://ghproxy.net/';
 
 enum UpdateInstallOutcome { restarting, installerOpened, permissionRequired }
 
@@ -344,11 +345,17 @@ class GitHubUpdateService implements AppUpdateService {
     if (asset == null) {
       throw UpdateException('最新版本缺少安装包：$assetName');
     }
-    final downloadUrl = _requiredUri(asset, 'browser_download_url');
+    final downloadUrl = _isAndroid
+        ? _proxiedDownloadUri(_requiredUri(asset, 'browser_download_url'))
+        : _requiredUri(asset, 'browser_download_url');
     final checksumSha256 = _assetSha256(asset);
     final checksumAsset = _findAsset(assets, '$assetName.sha256');
     final checksumUrl = checksumAsset == null
         ? null
+        : _isAndroid
+        ? _proxiedDownloadUri(
+            _requiredUri(checksumAsset, 'browser_download_url'),
+          )
         : _requiredUri(checksumAsset, 'browser_download_url');
     if (checksumSha256 == null && checksumUrl == null) {
       throw UpdateException('最新版本缺少校验信息：$assetName.sha256');
@@ -552,6 +559,13 @@ class GitHubUpdateService implements AppUpdateService {
 
   static String _downloadKey(UpdateRelease release) {
     return '${release.tag}|${release.downloadUrl}';
+  }
+
+  static Uri _proxiedDownloadUri(Uri uri) {
+    if (uri.host != 'github.com' || uri.scheme != 'https') {
+      return uri;
+    }
+    return Uri.parse('$_androidDownloadProxyPrefix$uri');
   }
 
   @override
