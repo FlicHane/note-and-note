@@ -1,0 +1,143 @@
+name: Build Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.32.0
+          channel: stable
+          cache: true
+
+      - name: Extract release version
+        shell: pwsh
+        run: |
+          $versionLine = Select-String -LiteralPath pubspec.yaml `
+            -Pattern '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+$'
+          if ($null -eq $versionLine) {
+            throw 'pubspec.yaml 中缺少有效的 version: x.y.z+n'
+          }
+          "RELEASE_VERSION=$($versionLine.Matches[0].Groups[1].Value)" |
+            Out-File -FilePath $Env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Windows release
+        run: flutter build windows --release "--dart-define=APP_VERSION=${{ env.RELEASE_VERSION }}"
+
+      - name: Package Windows release
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path build\github-release -Force | Out-Null
+          $zipPath = "build\github-release\Note-and-Note-Windows.zip"
+          Compress-Archive `
+            -Path build\windows\x64\runner\Release\* `
+            -DestinationPath $zipPath `
+            -CompressionLevel Optimal `
+            -Force
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$zipPath.sha256" -Value "$hash  Note-and-Note-Windows.zip" -Encoding ascii
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            build/github-release/Note-and-Note-Windows.zip
+            build/github-release/Note-and-Note-Windows.zip.sha256
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.32.0
+          channel: stable
+          cache: true
+
+      - name: Extract release version
+        run: |
+          version="$(sed -n 's/^version:[[:space:]]*\([0-9][0-9.]*\)+[0-9][0-9]*$/\1/p' pubspec.yaml)"
+          if [ -z "$version" ]; then
+            echo "pubspec.yaml 中缺少有效的 version: x.y.z+n" >&2
+            exit 1
+          fi
+          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Android release
+        run: flutter build apk --release "--dart-define=APP_VERSION=${{ env.RELEASE_VERSION }}"
+
+      - name: Package Android release
+        run: |
+          mkdir -p build/github-release
+          cp build/app/outputs/flutter-apk/app-release.apk build/github-release/Note-and-Note-Android.apk
+          sha256sum build/github-release/Note-and-Note-Android.apk > build/github-release/Note-and-Note-Android.apk.sha256
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: |
+            build/github-release/Note-and-Note-Android.apk
+            build/github-release/Note-and-Note-Android.apk.sha256
+          if-no-files-found: error
+
+  release:
+    runs-on: ubuntu-latest
+    needs:
+      - windows
+      - android
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/*.zip
+            release/*.apk
+            release/*.sha256
+          generate_release_notes: true
