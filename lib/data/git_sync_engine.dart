@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'package:git_dart/git_dart.dart';
 import 'package:path/path.dart' as p;
 
+import 'system_proxy.dart';
 import 'sync_types.dart';
 
 class GitSyncEngine implements SyncEngine {
@@ -20,7 +21,10 @@ class GitSyncEngine implements SyncEngine {
     if (!runInIsolate) {
       return Future.sync(() => _sync(repoPath, credentials));
     }
-    return Isolate.run(() => _sync(repoPath, credentials));
+    return Isolate.run(() {
+      installSystemProxy(credentials.proxy);
+      return _sync(repoPath, credentials);
+    });
   }
 
   @override

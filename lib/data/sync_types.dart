@@ -3,11 +3,13 @@ class SyncCredentials {
     required this.repoUrl,
     required this.username,
     required this.token,
+    this.proxy,
   });
 
   final String repoUrl;
   final String username;
   final String token;
+  final Map<String, Object?>? proxy;
 
   @override
   String toString() =>

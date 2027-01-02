@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 
 import '../data/card_repository.dart';
 import '../data/secret_store.dart';
+import '../data/system_proxy.dart';
 import '../data/sync_config_store.dart';
 import '../data/sync_types.dart';
 import 'board_controller.dart';
@@ -124,6 +125,7 @@ class SyncController extends ChangeNotifier {
           repoUrl: config.repoUrl,
           username: config.username,
           token: token,
+          proxy: SystemProxy.cached?.toMessage(),
         ),
       );
       if (result.hasConflict) {

@@ -11,6 +11,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../app_version.dart';
+import 'system_proxy.dart';
 
 const _updateChannel = MethodChannel('note_and_note/update');
 const _windowsAssetName = 'Note-and-Note-Windows.zip';
@@ -267,27 +268,13 @@ class GitHubUpdateService implements AppUpdateService {
       return override;
     }
     if (Platform.isAndroid) {
-      Map<String, dynamic>? proxy;
-      try {
-        proxy = await _updateChannel.invokeMapMethod<String, dynamic>(
-          'httpProxy',
-        );
-      } on PlatformException {
-        proxy = null;
-      } on MissingPluginException {
-        proxy = null;
-      }
-      final host = proxy?['host'];
-      final port = proxy?['port'];
-      if (host is String && host.isNotEmpty && port is int && port > 0) {
-        final formattedHost = host.contains(':') && !host.startsWith('[')
-            ? '[$host]'
-            : host;
+      final proxy = await SystemProxy.read();
+      if (proxy != null) {
         final inner = HttpClient()
           ..connectionTimeout = const Duration(seconds: 20)
           ..findProxy = (uri) {
             if (uri.scheme == 'http' || uri.scheme == 'https') {
-              return 'PROXY $formattedHost:$port';
+              return 'PROXY ${proxy.authority}';
             }
             return 'DIRECT';
           };

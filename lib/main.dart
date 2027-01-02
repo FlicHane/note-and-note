@@ -10,6 +10,7 @@ import 'data/card_repository.dart';
 import 'data/font_settings_store.dart';
 import 'data/git_sync_engine.dart';
 import 'data/secret_store.dart';
+import 'data/system_proxy.dart';
 import 'data/sync_config_store.dart';
 import 'data/viewport_state_store.dart';
 import 'state/board_controller.dart';
@@ -18,6 +19,8 @@ import 'state/sync_controller.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  await SystemProxy.read();
 
   final supportDirectory = await getApplicationSupportDirectory();
   await _migrateLegacySupportDirectory(supportDirectory);
@@ -50,6 +53,7 @@ Future<void> main() async {
     initial: await fontSettingsStore.load(),
   );
   final secretStore = FlutterSecretStore();
+  useSystemProxyHttpClient();
   final syncController = SyncController(
     repository: repository,
     boardController: boardController,
