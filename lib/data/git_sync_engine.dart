@@ -61,6 +61,14 @@ Future<SyncResult> _sync(String repoPath, SyncCredentials credentials) async {
         if (localCommit == null) {
           throw StateError('本地仓库没有提交');
         }
+        if (_isUnrelatedHistory(repository, localCommit, remoteCommit)) {
+          _rebaseLocalHistory(
+            repository,
+            localCommit,
+            remoteCommit,
+            author: _identity(),
+          );
+        }
         if (localCommit != remoteCommit) {
           final mergeResult = merge(
             repository,
@@ -118,6 +126,50 @@ Future<SyncResult> _sync(String repoPath, SyncCredentials credentials) async {
   } finally {
     repository.close();
   }
+}
+
+bool _isUnrelatedHistory(
+  Repository repository,
+  ObjectId localCommit,
+  ObjectId remoteCommit,
+) {
+  return mergeBases(repository, localCommit, remoteCommit).isEmpty;
+}
+
+void _rebaseLocalHistory(
+  Repository repository,
+  ObjectId localCommit,
+  ObjectId remoteCommit, {
+  required Identity author,
+}) {
+  reset(repository, remoteCommit, mode: ResetMode.hard);
+  final localChanges = repository.status(
+    includeUntracked: true,
+    trustStatCache: false,
+    collapseUntrackedDirectories: false,
+  );
+  final staged = <String>{};
+  for (final entry in localChanges.entries) {
+    if (_isSyncedPath(entry.path)) {
+      staged.add(entry.path);
+    }
+    if (entry.oldPath != null && _isSyncedPath(entry.oldPath!)) {
+      staged.add(entry.oldPath!);
+    }
+  }
+  if (staged.isEmpty) {
+    return;
+  }
+  for (final path in staged) {
+    repository.stage(path);
+  }
+  repository.commitIndex(
+    message: '采用远端历史后保存本地卡片',
+    author: author,
+    committer: author,
+    noVerify: true,
+    sign: false,
+  );
 }
 
 void _normalizeMergedCardNewlines(
