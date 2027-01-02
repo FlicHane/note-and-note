@@ -8,7 +8,7 @@ plugins {
 android {
     namespace = "com.example.flics_thing"
     compileSdk = 35
-    ndkVersion = "26.3.11579264"
+    ndkVersion = "29.0.13599879"
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
